@@ -1,31 +1,52 @@
-# Charts & Custom Container Builds
+# uncharted311/charts
 
-Dieses Verzeichnis ist als autarkes Template für das Repository `https://github.com/uncharted311/charts` vorbereitet.
+Zentrales Repository für selbst gebaute, gehärtete Container-Images und global nutzbare DNS-Blocklisten.
 
-## Übernahme nach `uncharted311/charts`
-1. Den gesamten Inhalt von `charts/` (inkl. `.github/`, `.renovaterc.json5`, `.yamllint`, `applications/`) in das Root-Verzeichnis von `uncharted311/charts` kopieren und pushen.
-2. In den Repository-Einstellungen von `uncharted311/charts` unter **Settings → Secrets and variables → Actions** (analog zu `home-ops`) folgende Secrets hinterlegen, damit der Renovate-Workflow PRs erstellen/automergen darf:
+## Inhalt
+
+| Bereich | Beschreibung | Details |
+| :--- | :--- | :--- |
+| **[applications/](applications/README.md)** | Autarke Dockerfiles für Multi-Arch Container-Images (`ghcr.io/uncharted311/*`) | [applications/README.md](applications/README.md) |
+| **DNS-Blocklisten** | Global gehostete Block- und Filterlisten (z. B. für Technitium DNS, Pi-hole, AdGuard Home) | Raw-URLs über GitHub |
+| **.github/workflows/** | Automatische Multi-Arch-Builds (`amd64`/`arm64`), Daily-Security-Rebuilds & Renovate | CI/CD |
+
+---
+
+## Container-Images (`ghcr.io/uncharted311/*`)
+
+Alle Images unter [`applications/`](applications/README.md) werden automatisch durch GitHub Actions gebaut und in die **GitHub Container Registry (GHCR)** gepusht:
+
+- **[`ghcr.io/uncharted311/openresty`](applications/openresty/README.md)** – Upstream `openresty/openresty` (Alpine-fat) kombiniert mit dem offiziellen CrowdSec OpenResty Lua-Bouncer & AppSec WAF-Support (`crowdsecurity/cs-openresty-bouncer`).
+
+### Tagging- & Update-Konzept
+
+Jeder Build veröffentlicht drei Tags:
+- **Laufendes Tag (empfohlen für GitOps / Renovate):** `<basisversion>-<YYYYMMDDHHMM>` (z. B. `1.31.9.1-202612081455`)
+- **Basisversions-Tag:** `<basisversion>` (z. B. `1.31.9.1`)
+- **Rolling Tag:** `latest`
+
+Damit Sicherheitsupdates für Alpine, OpenSSL und Upstream-Basis-Images ohne Verzögerung ankommen:
+1. **Renovate** prüft alle 8 Stunden (`schedule: 0 */8 * * *`) auf neue Upstream-Images (`FROM`), `# renovate:`-`ARG`s und GitHub Actions und merged Patch-/Minor-Updates automatisch.
+2. **Nächtlicher Rebuild** (`.github/workflows/build-images.yml`, täglich `03:00 UTC`) baut alle Images mit `--no-cache` und `apk upgrade --no-cache` neu, sodass auch reine OS-/OpenSSL-CVEs sofort ein neues laufendes Tag erhalten.
+
+---
+
+## DNS-Blocklisten
+
+Die in diesem Repository gepflegten DNS-Blocklisten können global per GitHub-Raw-URL eingebunden werden (z. B. in Technitium DNS über `Block List URLs`, Pi-hole oder AdGuard Home):
+
+```text
+https://raw.githubusercontent.com/uncharted311/charts/main/<pfad-zur-blockliste>
+```
+
+> Hinweis: Änderungen an Blocklisten greifen nach jedem Push automatisch für alle angebundenen DNS-Server beim nächsten Listen-Refresh.
+
+---
+
+## Repository-Setup & Betrieb
+
+1. **Secrets für Renovate** (*Settings → Secrets and variables → Actions*):
    - `BOT_APP_ID`
    - `BOT_APP_PRIVATE_KEY`
-3. Unter **Settings → Actions → General → Workflow permissions** sicherstellen, dass **Read and write permissions** (oder `packages: write` im Workflow) aktiv ist.
-4. Falls `ghcr.io/uncharted311/openresty` öffentlich pullbar sein soll (damit `proxy` ohne `docker login` pullen kann), nach dem ersten Lauf im GitHub-Package **Package settings → Change visibility → Public** setzen.
-
-## Automatisches Tagging & Updates
-- `.github/workflows/build-images.yml` erkennt automatisch jeden Ordner `applications/<app>/Dockerfile`.
-- Jeder Build erzeugt:
-  - Laufendes Tag: `ghcr.io/uncharted311/<app>:<basisversion>-<YYYYMMDDHHMM>` (z. B. `1.31.9.1-202612081545`)
-  - Basis-Tag: `ghcr.io/uncharted311/<app>:<basisversion>`
-  - `:latest`
-- Ein täglicher Cron (`03:00 UTC`) baut alle Apps mit `--no-cache` und `apk upgrade --no-cache` neu, sodass auch Alpine-/OpenSSL-CVEs ohne neuen Upstream-Release-Tag sofort in einem neuen laufenden Tag landen.
-- `.renovaterc.json5` aktualisiert `FROM`-Images, `# renovate:`-`ARG`s und GitHub Actions automatisch per Automerge (Patch/Minor/Digest).
-
-## Weitere Applications ergänzen
-Einfach `applications/<neue-app>/Dockerfile` anlegen (optional mit `image.env` für `IMAGE_NAME` und `PLATFORMS`, Default: `<neue-app>` + `linux/amd64,linux/arm64`). Der Build-Workflow nimmt sie ohne Workflow-Anpassung automatisch mit auf.
-
-## Umstellung in `home-ops` nach dem ersten Build
-Sobald das erste Tag (z. B. `1.31.9.1-202612081545`) unter `ghcr.io/uncharted311/openresty` veröffentlicht ist, in `applications/proxy/docker-compose.yml` beim Service `openresty` den `build:`-Block durch das Image ersetzen:
-
-```yaml
-  openresty:
-    image: ghcr.io/uncharted311/openresty:1.31.9.1-202612081545
-```
+2. **GHCR-Berechtigungen** (*Settings → Actions → General → Workflow permissions*): `Read and write permissions` (oder `packages: write` im Workflow).
+3. **Sichtbarkeit von neuen Packages:** Neu erzeugte Pakete unter `ghcr.io/uncharted311/*` ggf. einmalig in den jeweiligen **Package settings → Change visibility → Public** freischalten, damit Server ohne Registry-Login pullen können.
