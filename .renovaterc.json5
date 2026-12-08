@@ -1,0 +1,53 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: [
+    'config:recommended',
+    'docker:enableMajor',
+    'helpers:pinGitHubActionDigests',
+    ':dependencyDashboard',
+    ':semanticCommits',
+    ':timezone(Europe/Berlin)',
+    ':prHourlyLimitNone',
+  ],
+  dependencyDashboard: {
+    title: 'Renovate Dashboard',
+  },
+  assignees: [
+    'uncharted311',
+  ],
+  prConcurrentLimit: 20,
+  pinDigests: false,
+  enabledManagers: [
+    'dockerfile',
+    'github-actions',
+    'custom.regex',
+  ],
+  customManagers: [
+    {
+      customType: 'regex',
+      description: 'Track # renovate ARG versions inside Dockerfiles',
+      managerFilePatterns: [
+        '/^applications/.*Dockerfile$/',
+      ],
+      matchStrings: [
+        '#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)(?:\\s+versioning=(?<versioning>\\S+))?\\s*\\n\\s*ARG\\s+[A-Z0-9_]+=(?<currentValue>[^\\s]+)',
+      ],
+    },
+  ],
+  packageRules: [
+    {
+      description: 'Automerge patch and minor updates for upstream base images and bouncer dependencies',
+      matchManagers: [
+        'dockerfile',
+        'custom.regex',
+        'github-actions',
+      ],
+      matchUpdateTypes: [
+        'digest',
+        'patch',
+        'minor',
+      ],
+      automerge: true,
+    },
+  ],
+}
