@@ -8,8 +8,8 @@ on:
       - 'applications/**'
       - '.github/workflows/build-images.yml'
   schedule:
-    # Taeglicher Rebuild (mit --no-cache & --pull) fuer frische Alpine-/OpenSSL-Security-Patches
-    - cron: '0 3 * * *'
+    # Alle 4 Stunden pruefen, ob Upstream-Digest oder OS-Pakete (z. B. OpenSSL) neu sind
+    - cron: '0 */4 * * *'
   workflow_dispatch:
     inputs:
       app:
@@ -17,10 +17,10 @@ on:
         required: true
         default: 'all'
         type: string
-      no_cache:
-        description: 'Build-Cache ignorieren (frisches apk upgrade erzwingen)'
+      force_rebuild:
+        description: 'Rebuild ohne Aenderungspruefung erzwingen'
         required: true
-        default: true
+        default: false
         type: boolean
 
 concurrency:
@@ -76,7 +76,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve image metadata & running tag
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream changes & resolve metadata
         id: meta
         shell: bash
         run: |
@@ -96,17 +106,59 @@ jobs:
           image_lc=$(printf '%s' "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
           registry_image="ghcr.io/${owner_lc}/${image_lc}"
 
-          # Extrahiert Basis-Version aus dem finalen FROM im Dockerfile (z. B. 1.31.9.1)
           base_from=$(awk '/^FROM[[:space:]]+/ {line=$2} END {print line}' "${app_dir}/Dockerfile")
           base_tag="${base_from##*:}"
           base_ver=$(printf '%s' "${base_tag}" | sed -E 's/-(alpine|bookworm|bullseye|trixie|ubuntu|debian).*$//')
           [ -n "${base_ver}" ] || base_ver="0.0.0"
 
+          base_digest=$(docker buildx imagetools inspect "${base_from}" --format '{{json .Manifest}}' | jq -r '.digest')
+
+          needs_build="false"
+          no_cache="false"
+          reason=""
+
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force_rebuild == true }}" = "true" ] || [ "${{ github.event_name == 'workflow_dispatch' }}" = "true" ]; then
+            needs_build="true"
+            no_cache="${{ inputs.force_rebuild == true }}"
+            reason="Manueller Trigger bzw. Git-Push auf main"
+          elif ! docker pull -q "${registry_image}:latest" >/dev/null 2>&1; then
+            needs_build="true"
+            no_cache="true"
+            reason="Noch kein bestehendes Image in GHCR gefunden"
+          else
+            stored_digest=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${registry_image}:latest" 2>/dev/null || true)
+            if [ "${stored_digest}" != "${base_digest}" ]; then
+              needs_build="true"
+              no_cache="true"
+              reason="Upstream Base-Image-Digest geaendert (${stored_digest:-none} -> ${base_digest})"
+            else
+              outdated=$(docker run --rm --entrypoint sh "${registry_image}:latest" -c '
+                if command -v apk >/dev/null 2>&1; then
+                  apk update >/dev/null 2>&1 || exit 2
+                  apk version -l "<" | grep -v "^Installed:" || true
+                elif command -v apt-get >/dev/null 2>&1; then
+                  apt-get update -qq >/dev/null 2>&1 || exit 2
+                  apt-get -s upgrade 2>/dev/null | grep "^Inst " || true
+                fi
+              ' || echo "CHECK_FAILED")
+
+              if [ -n "${outdated}" ]; then
+                needs_build="true"
+                no_cache="true"
+                reason="Ausstehende OS-/Security-Paketupdates erkannt"
+              else
+                reason="Keine Aenderung bei Base-Image-Digest oder OS-Paketen -> Build uebersprungen"
+              fi
+            fi
+          fi
+
           build_ts=$(date -u +%Y%m%d%H%M)
           running_tag="${base_ver}-${build_ts}"
 
           {
-            echo "image=${registry_image}"
+            echo "needs_build=${needs_build}"
+            echo "no_cache=${no_cache}"
+            echo "base_digest=${base_digest}"
             echo "platforms=${PLATFORMS}"
             echo "running_tag=${running_tag}"
             echo "tags<<EOF"
@@ -116,32 +168,25 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Building ${registry_image}:${running_tag} (${PLATFORMS})"
+          echo "${reason}"
 
       - name: Set up QEMU
+        if: steps.meta.outputs.needs_build == 'true'
         uses: docker/setup-qemu-action@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Build and push image
+        if: steps.meta.outputs.needs_build == 'true'
         uses: docker/build-push-action@v7
         with:
           context: ./applications/${{ matrix.app }}
           file: ./applications/${{ matrix.app }}/Dockerfile
           platforms: ${{ steps.meta.outputs.platforms }}
           pull: true
-          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
+          no-cache: ${{ steps.meta.outputs.no_cache == 'true' }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.running_tag }}
+            org.opencontainers.image.base.digest=${{ steps.meta.outputs.base_digest }}

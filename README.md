@@ -7,8 +7,8 @@ Zentrales Repository für selbst gebaute, gehärtete Container-Images und global
 | Bereich | Beschreibung | Details |
 | :--- | :--- | :--- |
 | **[applications/](applications/README.md)** | Autarke Dockerfiles für Multi-Arch Container-Images (`ghcr.io/uncharted311/*`) | [applications/README.md](applications/README.md) |
-| **DNS-Blocklisten** | Global gehostete Block- und Filterlisten (z. B. für Technitium DNS, Pi-hole, AdGuard Home) | Raw-URLs über GitHub |
-| **.github/workflows/** | Automatische Multi-Arch-Builds (`amd64`/`arm64`), Daily-Security-Rebuilds & Renovate | CI/CD |
+| **[dns-lists/](dns-lists/README.md)** | Global gehostete Block- und Filterlisten (z. B. für Technitium DNS, Pi-hole, AdGuard Home) | [dns-lists/README.md](dns-lists/README.md) |
+| **.github/workflows/** | Automatische Multi-Arch-Builds (`amd64`/`arm64`), 4h-Security-Check & Renovate | CI/CD |
 
 ---
 
@@ -25,21 +25,21 @@ Jeder Build veröffentlicht drei Tags:
 - **Basisversions-Tag:** `<basisversion>` (z. B. `1.31.9.1`)
 - **Rolling Tag:** `latest`
 
-Damit Sicherheitsupdates für Alpine, OpenSSL und Upstream-Basis-Images ohne Verzögerung ankommen:
-1. **Renovate** prüft alle 8 Stunden (`schedule: 0 */8 * * *`) auf neue Upstream-Images (`FROM`), `# renovate:`-`ARG`s und GitHub Actions und merged Patch-/Minor-Updates automatisch.
-2. **Nächtlicher Rebuild** (`.github/workflows/build-images.yml`, täglich `03:00 UTC`) baut alle Images mit `--no-cache` und `apk upgrade --no-cache` neu, sodass auch reine OS-/OpenSSL-CVEs sofort ein neues laufendes Tag erhalten.
+Damit Sicherheitsupdates für Alpine, OpenSSL und Upstream-Basis-Images innerhalb weniger Stunden und ohne unnötige Leer-Builds ankommen:
+1. **Renovate** prüft alle 4 Stunden (`cron: 0 */4 * * *`) auf neue Upstream-Images (`FROM`), `# renovate:`-`ARG`s und GitHub Actions und merged Patch-/Minor-Updates automatisch.
+2. **Smart-Rebuild alle 4 Stunden** (`.github/workflows/build-images.yml`, `cron: 0 */4 * * *`): Prüft zunächst ohne Build, ob sich der Upstream-Base-Image-Digest geändert hat oder im Container neue OS-/Security-Paketupdates (`apk` / `apt`) vorliegen. Nur wenn tatsächlich eine Änderung existiert (oder bei einem Push auf `main`), wird mit `--no-cache` und `apk upgrade --no-cache` ein neues laufendes Tag gebaut.
 
 ---
 
 ## DNS-Blocklisten
 
-Die in diesem Repository gepflegten DNS-Blocklisten können global per GitHub-Raw-URL eingebunden werden (z. B. in Technitium DNS über `Block List URLs`, Pi-hole oder AdGuard Home):
+Die in [`dns-lists/`](dns-lists/README.md) gepflegten DNS-Blocklisten können global per GitHub-Raw-URL eingebunden werden (z. B. in Technitium DNS über `Block List URLs`, Pi-hole oder AdGuard Home):
 
 ```text
-https://raw.githubusercontent.com/uncharted311/charts/main/<pfad-zur-blockliste>
+https://raw.githubusercontent.com/uncharted311/charts/main/dns-lists/<dateiname>
 ```
 
-> Hinweis: Änderungen an Blocklisten greifen nach jedem Push automatisch für alle angebundenen DNS-Server beim nächsten Listen-Refresh.
+> Hinweis: Änderungen an Blocklisten greifen nach jedem Push automatisch für alle angebundenen DNS-Instanzen beim nächsten Listen-Refresh.
 
 ---
 

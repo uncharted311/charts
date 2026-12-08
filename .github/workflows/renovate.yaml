@@ -9,7 +9,7 @@ on:
     paths:
       - .renovaterc.json5
   schedule:
-    - cron: 0 */8 * * *
+    - cron: 0 */4 * * *
   workflow_dispatch:
     inputs:
       dryRun:
