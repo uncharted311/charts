@@ -36,6 +36,19 @@
   ],
   packageRules: [
     {
+      description: 'Changelog & Release Notes for OpenResty base images',
+      matchDatasources: [
+        'docker',
+      ],
+      matchPackageNames: [
+        'openresty/openresty',
+        'docker.io/openresty/openresty',
+      ],
+      sourceUrl: 'https://github.com/openresty/openresty',
+      changelogUrl: 'https://github.com/openresty/openresty/releases',
+      extractVersion: '^(?<version>\\d+\\.\\d+\\.\\d+\\.\\d+)',
+    },
+    {
       description: 'Automerge patch and minor updates for upstream base images and bouncer dependencies',
       matchManagers: [
         'dockerfile',
