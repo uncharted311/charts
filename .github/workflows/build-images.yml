@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -75,6 +75,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -116,40 +118,61 @@ jobs:
           needs_build="false"
           no_cache="false"
           reason=""
+          stored_digest=""
+          prev_version=""
+          prev_revision=""
+          : > /tmp/prev_pkgs.txt
+          : > /tmp/prev_outdated.txt
+
+          if docker pull -q "${registry_image}:latest" >/dev/null 2>&1; then
+            stored_digest=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${registry_image}:latest" 2>/dev/null || true)
+            prev_version=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "${registry_image}:latest" 2>/dev/null || true)
+            prev_revision=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${registry_image}:latest" 2>/dev/null || true)
+
+            docker run --rm --entrypoint sh "${registry_image}:latest" -c '
+              if command -v apk >/dev/null 2>&1; then
+                apk info -v 2>/dev/null | sort || true
+              elif command -v dpkg-query >/dev/null 2>&1; then
+                dpkg-query -W -f="${Package}=${Version}\n" 2>/dev/null | sort || true
+              fi
+            ' > /tmp/prev_pkgs.txt 2>/dev/null || true
+
+            outdated=$(docker run --rm --entrypoint sh "${registry_image}:latest" -c '
+              if command -v apk >/dev/null 2>&1; then
+                apk update >/dev/null 2>&1 || exit 2
+                apk version -l "<" | grep -v "^Installed:" || true
+              elif command -v apt-get >/dev/null 2>&1; then
+                apt-get update -qq >/dev/null 2>&1 || exit 2
+                apt-get -s upgrade 2>/dev/null | grep "^Inst " || true
+              fi
+            ' || echo "CHECK_FAILED")
+            printf '%s\n' "${outdated}" > /tmp/prev_outdated.txt
+          else
+            outdated=""
+          fi
 
           if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force_rebuild == true }}" = "true" ] || [ "${{ github.event_name == 'workflow_dispatch' }}" = "true" ]; then
             needs_build="true"
             no_cache="${{ inputs.force_rebuild == true }}"
-            reason="Manueller Trigger bzw. Git-Push auf main"
-          elif ! docker pull -q "${registry_image}:latest" >/dev/null 2>&1; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              reason="Git-Push auf main (Aenderung im App-Verzeichnis oder Workflow)"
+            else
+              reason="Manueller Trigger (workflow_dispatch, force_rebuild=${{ inputs.force_rebuild }})"
+            fi
+          elif [ -z "${prev_version}" ] && [ -z "${stored_digest}" ]; then
             needs_build="true"
             no_cache="true"
-            reason="Noch kein bestehendes Image in GHCR gefunden"
+            reason="Erst-Build (noch kein bestehendes Image in GHCR gefunden)"
+          elif [ "${stored_digest}" != "${base_digest}" ]; then
+            needs_build="true"
+            no_cache="true"
+            reason="Upstream Base-Image-Digest geaendert (${stored_digest:-none} -> ${base_digest})"
+          elif [ -n "${outdated}" ]; then
+            needs_build="true"
+            no_cache="true"
+            reason="Ausstehende OS-/Security-Paketupdates erkannt"
           else
-            stored_digest=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${registry_image}:latest" 2>/dev/null || true)
-            if [ "${stored_digest}" != "${base_digest}" ]; then
-              needs_build="true"
-              no_cache="true"
-              reason="Upstream Base-Image-Digest geaendert (${stored_digest:-none} -> ${base_digest})"
-            else
-              outdated=$(docker run --rm --entrypoint sh "${registry_image}:latest" -c '
-                if command -v apk >/dev/null 2>&1; then
-                  apk update >/dev/null 2>&1 || exit 2
-                  apk version -l "<" | grep -v "^Installed:" || true
-                elif command -v apt-get >/dev/null 2>&1; then
-                  apt-get update -qq >/dev/null 2>&1 || exit 2
-                  apt-get -s upgrade 2>/dev/null | grep "^Inst " || true
-                fi
-              ' || echo "CHECK_FAILED")
-
-              if [ -n "${outdated}" ]; then
-                needs_build="true"
-                no_cache="true"
-                reason="Ausstehende OS-/Security-Paketupdates erkannt"
-              else
-                reason="Keine Aenderung bei Base-Image-Digest oder OS-Paketen -> Build uebersprungen"
-              fi
-            fi
+            reason="Keine Aenderung bei Base-Image-Digest oder OS-Paketen -> Build uebersprungen"
           fi
 
           build_ts=$(date -u +%Y%m%d%H%M)
@@ -158,7 +181,14 @@ jobs:
           {
             echo "needs_build=${needs_build}"
             echo "no_cache=${no_cache}"
+            echo "reason=${reason}"
+            echo "registry_image=${registry_image}"
+            echo "base_from=${base_from}"
+            echo "base_ver=${base_ver}"
             echo "base_digest=${base_digest}"
+            echo "prev_digest=${stored_digest}"
+            echo "prev_version=${prev_version}"
+            echo "prev_revision=${prev_revision}"
             echo "platforms=${PLATFORMS}"
             echo "running_tag=${running_tag}"
             echo "tags<<EOF"
@@ -190,3 +220,119 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.running_tag }}
             org.opencontainers.image.base.digest=${{ steps.meta.outputs.base_digest }}
+
+      - name: Generate changelog & publish GitHub Release
+        if: steps.meta.outputs.needs_build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          app="${{ matrix.app }}"
+          app_dir="applications/${app}"
+          registry_image="${{ steps.meta.outputs.registry_image }}"
+          running_tag="${{ steps.meta.outputs.running_tag }}"
+          base_from="${{ steps.meta.outputs.base_from }}"
+          base_digest="${{ steps.meta.outputs.base_digest }}"
+          prev_digest="${{ steps.meta.outputs.prev_digest }}"
+          prev_version="${{ steps.meta.outputs.prev_version }}"
+          prev_revision="${{ steps.meta.outputs.prev_revision }}"
+          reason="${{ steps.meta.outputs.reason }}"
+
+          # Paketliste des neu gebauten Images ziehen
+          : > /tmp/new_pkgs.txt
+          if docker pull -q "${registry_image}:${running_tag}" >/dev/null 2>&1; then
+            docker run --rm --entrypoint sh "${registry_image}:${running_tag}" -c '
+              if command -v apk >/dev/null 2>&1; then
+                apk info -v 2>/dev/null | sort || true
+              elif command -v dpkg-query >/dev/null 2>&1; then
+                dpkg-query -W -f="${Package}=${Version}\n" 2>/dev/null | sort || true
+              fi
+            ' > /tmp/new_pkgs.txt 2>/dev/null || true
+          fi
+
+          # Pinned Build-Args aus dem Dockerfile auslesen
+          build_args=$(sed -n 's/^ARG[[:space:]]\{1,\}\([A-Z0-9_]*=.*\)$/\1/p' "${app_dir}/Dockerfile" || true)
+
+          # Git-Aenderungen seit dem letzten gebauten Commit fuer diese App
+          git_commits=""
+          if [ -n "${prev_revision}" ] && git cat-file -e "${prev_revision}^{commit}" 2>/dev/null; then
+            git_commits=$(git log --no-merges --pretty=format:'- `%h` %s (%an)' "${prev_revision}..${{ github.sha }}" -- "${app_dir}" || true)
+          fi
+          if [ -z "${git_commits}" ]; then
+            git_commits=$(git log -n 3 --no-merges --pretty=format:'- `%h` %s (%an)' "${{ github.sha }}" -- "${app_dir}" || true)
+          fi
+
+          # OS-Paket-Diff zwischen altem und neuem Image berechnen
+          pkg_diff=""
+          if [ -s /tmp/prev_pkgs.txt ] && [ -s /tmp/new_pkgs.txt ]; then
+            pkg_diff=$(diff -u /tmp/prev_pkgs.txt /tmp/new_pkgs.txt | grep -E '^[+-][^-+]' | head -n 60 || true)
+          fi
+          outdated_raw=$(grep -v '^$' /tmp/prev_outdated.txt 2>/dev/null || true)
+
+          {
+            echo "## Container-Build: \`${app}\` (\`${running_tag}\`)"
+            echo ""
+            echo "| Eigenschaft | Wert |"
+            echo "| :--- | :--- |"
+            echo "| **Auslöser** | ${reason} |"
+            echo "| **Version** | \`${prev_version:-erstmalig}\` ➔ \`${running_tag}\` |"
+            echo "| **Base Image** | \`${base_from}\` |"
+            echo "| **Base Digest** | \`${prev_digest:-none}\` ➔ \`${base_digest}\` |"
+            echo "| **Image Tags** | \`${registry_image}:${running_tag}\`, \`${registry_image}:${{ steps.meta.outputs.base_ver }}\`, \`${registry_image}:latest\` |"
+            echo "| **Git Commit** | \`${{ github.sha }}\` |"
+            echo ""
+
+            if [ -n "${build_args}" ]; then
+              echo "### Gepinnte Dockerfile-Abhängigkeiten"
+              echo '```ini'
+              echo "${build_args}"
+              echo '```'
+              echo ""
+            fi
+
+            if [ -n "${git_commits}" ]; then
+              echo "### Git-Änderungen (\`${app_dir}\`)"
+              echo "${git_commits}"
+              echo ""
+            fi
+
+            if [ -n "${outdated_raw}" ]; then
+              echo "### Erkannte ausstehende OS-Updates vor Rebuild"
+              echo '```text'
+              echo "${outdated_raw}"
+              echo '```'
+              echo ""
+            fi
+
+            if [ -n "${pkg_diff}" ]; then
+              echo "### Geänderte OS-Pakete im Image (Diff Alt ➔ Neu)"
+              echo '```diff'
+              echo "${pkg_diff}"
+              echo '```'
+              echo ""
+            elif [ -s /tmp/prev_pkgs.txt ]; then
+              echo "### Geänderte OS-Pakete im Image"
+              echo "_Keine Paketversions-Änderung zwischen altem und neuem Image._"
+              echo ""
+            fi
+          } > /tmp/release_notes.md
+
+          cat /tmp/release_notes.md >> "$GITHUB_STEP_SUMMARY"
+
+          release_tag="${app}-${running_tag}"
+          if gh release view "${release_tag}" >/dev/null 2>&1; then
+            gh release edit "${release_tag}" --title "${app} ${running_tag}" --notes-file /tmp/release_notes.md
+          else
+            gh release create "${release_tag}" --target "${{ github.sha }}" --title "${app} ${running_tag}" --notes-file /tmp/release_notes.md
+          fi
+
+      - name: Log skipped build summary
+        if: steps.meta.outputs.needs_build != 'true'
+        shell: bash
+        run: |
+          {
+            echo "## Build übersprungen: \`${{ matrix.app }}\`"
+            echo "- **Grund:** ${{ steps.meta.outputs.reason }}"
+            echo "- **Base Image:** \`${{ steps.meta.outputs.base_from }}\` (\`${{ steps.meta.outputs.base_digest }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
