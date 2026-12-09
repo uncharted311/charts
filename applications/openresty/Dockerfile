@@ -22,6 +22,8 @@ RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates gettext \
     && mkdir -p /etc/crowdsec/bouncers /var/lib/crowdsec/lua/templates /etc/nginx/conf.d /usr/local/openresty/lualib/plugins/crowdsec
 
+RUN rm -rf /usr/local/openresty/nginx/html/*
+
 COPY --from=bouncer-src /tmp/cs-openresty-bouncer/vendor/lua-resty-http/lib/ /usr/local/openresty/lualib/plugins/crowdsec/
 COPY --from=bouncer-src /tmp/lua-cs-bouncer/lib/ /usr/local/openresty/lualib/
 COPY --from=bouncer-src /tmp/lua-cs-bouncer/templates/ /var/lib/crowdsec/lua/templates/
