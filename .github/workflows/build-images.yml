@@ -6,7 +6,8 @@ on:
       - main
     paths:
       - 'applications/**'
-      - '.github/workflows/build-images.yml'
+      - '!applications/**/*.md'
+      - '!applications/**/README*'
   schedule:
     # Alle 4 Stunden pruefen, ob Upstream-Digest oder OS-Pakete (z. B. OpenSSL) neu sind
     - cron: '0 */4 * * *'
@@ -151,11 +152,27 @@ jobs:
             outdated=""
           fi
 
-          if [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force_rebuild == true }}" = "true" ] || [ "${{ github.event_name == 'workflow_dispatch' }}" = "true" ]; then
+          # Pruefen, ob bei einem Git-Push innerhalb von applications/<app> relevante Dateien (keine README/Markdown) geaendert wurden
+          app_git_changed="false"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            diff_base="${prev_revision}"
+            if [ -z "${diff_base}" ] || ! git cat-file -e "${diff_base}^{commit}" 2>/dev/null; then
+              diff_base="${{ github.event.before }}"
+            fi
+            if [ -n "${diff_base}" ] && [ "${diff_base}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${diff_base}^{commit}" 2>/dev/null; then
+              if ! git diff --quiet "${diff_base}" "${{ github.sha }}" -- "${app_dir}" ':!**/*.md' ':!**/README*'; then
+                app_git_changed="true"
+              fi
+            elif git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" -- "${app_dir}" ':!**/*.md' ':!**/README*' | grep -q .; then
+              app_git_changed="true"
+            fi
+          fi
+
+          if [ "${app_git_changed}" = "true" ] || [ "${{ inputs.force_rebuild == true }}" = "true" ] || [ "${{ github.event_name == 'workflow_dispatch' }}" = "true" ]; then
             needs_build="true"
             no_cache="${{ inputs.force_rebuild == true }}"
-            if [ "${{ github.event_name }}" = "push" ]; then
-              reason="Git-Push auf main (Aenderung im App-Verzeichnis oder Workflow)"
+            if [ "${app_git_changed}" = "true" ]; then
+              reason="Git-Push auf main (relevante Aenderung in ${app_dir})"
             else
               reason="Manueller Trigger (workflow_dispatch, force_rebuild=${{ inputs.force_rebuild }})"
             fi
@@ -172,7 +189,7 @@ jobs:
             no_cache="true"
             reason="Ausstehende OS-/Security-Paketupdates erkannt"
           else
-            reason="Keine Aenderung bei Base-Image-Digest oder OS-Paketen -> Build uebersprungen"
+            reason="Keine relevante Aenderung in ${app_dir} (nur Doku/anderer Pfad) und kein Base-Image-/OS-Update -> Build uebersprungen"
           fi
 
           build_ts=$(date -u +%Y%m%d%H%M)
@@ -254,13 +271,13 @@ jobs:
           # Pinned Build-Args aus dem Dockerfile auslesen
           build_args=$(sed -n 's/^ARG[[:space:]]\{1,\}\([A-Z0-9_]*=.*\)$/\1/p' "${app_dir}/Dockerfile" || true)
 
-          # Git-Aenderungen seit dem letzten gebauten Commit fuer diese App
+          # Git-Aenderungen seit dem letzten gebauten Commit fuer diese App (ohne reine README/Markdown-Commits)
           git_commits=""
           if [ -n "${prev_revision}" ] && git cat-file -e "${prev_revision}^{commit}" 2>/dev/null; then
-            git_commits=$(git log --no-merges --pretty=format:'- `%h` %s (%an)' "${prev_revision}..${{ github.sha }}" -- "${app_dir}" || true)
+            git_commits=$(git log --no-merges --pretty=format:'- `%h` %s (%an)' "${prev_revision}..${{ github.sha }}" -- "${app_dir}" ':!**/*.md' ':!**/README*' || true)
           fi
           if [ -z "${git_commits}" ]; then
-            git_commits=$(git log -n 3 --no-merges --pretty=format:'- `%h` %s (%an)' "${{ github.sha }}" -- "${app_dir}" || true)
+            git_commits=$(git log -n 3 --no-merges --pretty=format:'- `%h` %s (%an)' "${{ github.sha }}" -- "${app_dir}" ':!**/*.md' ':!**/README*' || true)
           fi
 
           # OS-Paket-Diff zwischen altem und neuem Image berechnen
